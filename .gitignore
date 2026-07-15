@@ -1,0 +1,17 @@
+# Compiled C binaries
+sender
+receiver
+*.o
+
+# Python Virtual Environment and Cache
+env/
+__pycache__/
+*.pyc
+*.pyo
+
+# Run Artifacts and Outputs
+playout_log.json
+relay_stats.json
+
+# macOS OS files
+.DS_Store

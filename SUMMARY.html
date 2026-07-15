@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Flaky Network — Design Summary</title>
+<style>
+  :root { --fg:#1a1d21; --bg:#ffffff; --dim:#5c6470; --line:#e3e6ea;
+          --code:#f4f6f8; --accent:#0b6e4f; --warn:#a33; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#e6e9ec; --bg:#14171a; --dim:#9aa3ad; --line:#2b3138;
+            --code:#1d2126; --accent:#4dbd8f; --warn:#e08080; }
+  }
+  body { margin:0 auto; max-width:860px; padding:2.5rem 1.25rem 4rem;
+         font:16px/1.6 -apple-system, "Segoe UI", Roboto, sans-serif;
+         color:var(--fg); background:var(--bg); }
+  h1 { font-size:1.7rem; margin:.2rem 0 .3rem; }
+  h2 { font-size:1.15rem; margin:2.2rem 0 .6rem; border-bottom:1px solid var(--line); padding-bottom:.3rem; }
+  .sub { color:var(--dim); margin-bottom:1.5rem; }
+  pre { background:var(--code); border:1px solid var(--line); border-radius:8px;
+        padding: .9rem 1rem; overflow-x:auto; font-size:.85rem; line-height:1.45; }
+  code { background:var(--code); padding:.08rem .3rem; border-radius:4px; font-size:.9em; }
+  pre code { background:none; padding:0; }
+  table { border-collapse:collapse; width:100%; font-size:.92rem; }
+  th, td { border:1px solid var(--line); padding:.45rem .6rem; text-align:left; }
+  th { background:var(--code); }
+  .ok { color:var(--accent); font-weight:600; }
+  .bad { color:var(--warn); font-weight:600; }
+  .note { border-left:3px solid var(--accent); padding:.5rem .9rem; background:var(--code);
+          border-radius:0 8px 8px 0; margin:1rem 0; }
+</style>
+</head>
+<body>
+
+<h1>The Flaky Network</h1>
+<p class="sub">Sender/receiver pair (C, POSIX sockets only) that carries a 160-byte
+frame every 20&nbsp;ms across a lossy, jittery, reordering, duplicating UDP relay —
+graded on deadline misses (≤1%), relay bytes (≤2.0×), and playout delay (lower wins).
+This summary was produced by the coding agent that co-wrote the solution.</p>
+
+<h2>1. Architecture</h2>
+<pre><code>harness source ──47010──▶ SENDER ──47001──▶ relay ──47002──▶ RECEIVER ──47020──▶ harness player
+                          (adds XOR parity)  drops/jitter/     (forward instantly,
+                                             reorder/dup       dedup, chain-decode)
+        feedback path 47003/47004: deliberately unused (0 bytes)</code></pre>
+<p>The relay is the adversary; both directions through it are metered.
+The player accepts a frame any time <em>before</em> its deadline
+<code>t0 + DELAY_MS + i·20ms</code> and keeps first arrival only.</p>
+
+<h2>2. The core trade, reasoned from the constraints</h2>
+<p>A lost packet has exactly two families of remedy: <strong>ask again</strong>
+(retransmission) or <strong>send insurance ahead of time</strong> (redundancy).
+Retransmission needs a NACK and a resend, each re-crossing the hostile network —
+on profile B that is 40–160&nbsp;ms of jitter alone, unusable at a 100&nbsp;ms playout
+budget. Redundancy costs only bytes, and the 2.0× cap buys almost exactly one
+extra 160-byte payload per packet. So the entire design is: spend the byte
+budget on the smartest possible second payload, and spend zero on feedback.</p>
+
+<h2>3. Wire format (sender → receiver)</h2>
+<pre><code>u32 seq (big-endian) | u8 flags | 160B current frame | [160B parity]
+
+flags bit0 = parity present; covers frames (seq−1, seq−2) as XOR
+flags bit1 = parity is frame seq−1 verbatim (only at seq==1)
+parity omitted when seq % 16 == 0   → avg 315 B/frame = 1.97× (cap 2.0×)</code></pre>
+<div class="note">Why XOR of <em>two</em> frames instead of a plain copy of the
+previous one, at identical byte cost? A copy repairs only single losses. The XOR
+repairs <em>either</em> missing neighbour, and consecutive parities
+<strong>chain-decode</strong>: lose packets i−1 and i, then f(i) comes back via
+parity(i+2)⊕f(i+1), which unlocks f(i−1) via parity(i+1)⊕f(i). The hidden
+grading profiles support Gilbert–Elliott burst loss and delay spikes
+(visible in relay.py) — a design that dies on any 2-burst was not acceptable.</div>
+
+<h2>4. Receiver: availability, not pacing</h2>
+<ul>
+  <li><strong>Forward immediately.</strong> The player performs the deadline
+  judgement and dedup itself; any receiver-side jitter buffer could only add
+  delay. Recovery and forwarding are event-driven on packet arrival.</li>
+  <li><strong>Seq-tagged ring buffers</strong> (4096 slots ≈ 82&nbsp;s) hold recent
+  payloads and parities; a slot is valid only if its stored seq matches, which
+  makes duplicates and ancient reordered packets harmless.</li>
+  <li><strong>Fixpoint decoder.</strong> After each packet, sweep a 256-frame
+  window: any parity with exactly one unknown neighbour reconstructs it and the
+  sweep repeats until no progress — this is what turns single-loss repair into
+  burst chain-decoding. A frame that is merely <em>late</em> (delay spike) is
+  also regenerated early from parity, because loss and lateness are the same
+  failure at the deadline.</li>
+</ul>
+
+<h2>5. The deadline algebra that sets delay_ms</h2>
+<pre><code>direct frame:        arrives at i·20 + d           needs  d ≤ DELAY
+single loss of i:    fixed by packet i+1 parity    needs  20 + d ≤ DELAY
+double loss (i−1,i): chain via packet i+2          f(i):   40 + d ≤ DELAY
+                                                   f(i−1): 40 + d ≤ DELAY − 20
+parity-skip loss:    also depth 2                  40 + d ≤ DELAY</code></pre>
+<p>With profile B's jitter d ∈ [20, 80]&nbsp;ms: DELAY = 100 makes single losses
+always recoverable but leaves the older frame of a double loss almost always
+dead (needs d ≤ 20, the distribution's minimum) — measured 1.00% misses, exactly
+at the cap. DELAY = 110 gives depth-2 recoveries headroom — measured 0.27%.
+That analysis, not trial and error, is why the graded number is 110.</p>
+
+<h2>6. Measured results (30 s runs; 15 s where noted)</h2>
+<table>
+  <tr><th>build</th><th>profile</th><th>delay</th><th>miss %</th><th>overhead</th><th>result</th></tr>
+  <tr><td>baseline</td><td>A</td><td>40</td><td>22.13*</td><td>1.02×</td><td class="bad">INVALID</td></tr>
+  <tr><td>baseline</td><td>A</td><td>60</td><td>2.40*</td><td>1.02×</td><td class="bad">INVALID (pure loss)</td></tr>
+  <tr><td>baseline</td><td>B</td><td>100</td><td>5.73*</td><td>1.02×</td><td class="bad">INVALID</td></tr>
+  <tr><td>XOR parity</td><td>A</td><td>60</td><td>0.53*</td><td>1.97×</td><td class="ok">VALID</td></tr>
+  <tr><td>XOR parity</td><td>A</td><td>55</td><td>0.87</td><td>1.97×</td><td class="ok">VALID (thin)</td></tr>
+  <tr><td>XOR parity</td><td>B</td><td>100</td><td>1.00</td><td>1.97×</td><td class="ok">VALID (edge)</td></tr>
+  <tr><td>XOR parity</td><td>B</td><td><strong>110</strong></td><td><strong>0.27</strong></td><td>1.97×</td><td class="ok"><strong>VALID — grade here</strong></td></tr>
+</table>
+<p class="sub">* 15-second exploratory runs. Overhead is deterministic
+(no feedback, fixed packet sizes): the relay counts bytes at receipt, so
+1.97× holds on any profile.</p>
+
+<h2>7. Systems-level notes (the bugs that matter in C)</h2>
+<ul>
+  <li><strong>Network byte order:</strong> v1 read the big-endian seq without
+  <code>ntohl()</code> and computed the parity-skip test on byte-swapped values —
+  which are divisible by 16 for all small seqs, so parity was silently never
+  attached. Found because the relay's byte count didn't move; logged in RUNLOG #4.</li>
+  <li><strong>Buffer ownership:</strong> the sender owns exactly two previous
+  payloads (memcpy'd, not pointed at); the receiver's ring slots are validated
+  by stored seq, never by position alone.</li>
+  <li><strong>Blocking:</strong> each process has a single blocking
+  <code>recvfrom</code> loop and does all work inline in microseconds; there is
+  no moment where waiting on one socket can starve another (no feedback socket).</li>
+</ul>
+
+<h2>8. Known limits & what would come next</h2>
+<ul>
+  <li>Sustained one-way jitter beyond ~90 ms blows both direct and recovery
+  paths at 110 ms — the fix is measuring jitter live and reporting the needed
+  delay, not a smarter code path.</li>
+  <li>Loss bursts of 4+ packets outlive the chain-decode budget; the next byte-
+  efficient step would be interleaved parity (cover (i−2, i−4)) trading 20 ms of
+  best-case recovery for burst depth, or adaptive parity depth driven by the
+  (currently unused) feedback path within the same 2.0× budget.</li>
+</ul>
+
+</body>
+</html>
